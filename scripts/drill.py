@@ -83,8 +83,9 @@ class Client:
             raise RuntimeError(f"提交订单失败：{status} {payload}")
         return payload["order"]
 
-    def resolve(self, rid: str, action: str):
-        status, payload = self._request("POST", f"/api/receipts/{rid}/{action}", {})
+    def resolve(self, rid: str, action: str, round_=None):
+        body = {} if round_ is None else {"round": round_}
+        status, payload = self._request("POST", f"/api/receipts/{rid}/{action}", body)
         return status, payload
 
     def wait_terminal(self, oid: str, timeout: float = 10.0) -> dict:
@@ -106,8 +107,12 @@ def free(snap: dict, zone_idx: int) -> dict:
     return {"cores": z["free"]["cores"], "hp": z["free"]["hugepages"], "vf": z["free"]["vf"]}
 
 
-def vf_events(snap: dict, order_id: str) -> list[dict]:
-    return [e for e in snap["vf_ledger"] if e["order_id"] == order_id]
+def vf_events(snap: dict, order_id: str, round_=None) -> list[dict]:
+    """取某单的 VF 领还事件；给 round 时同时按轮次过滤，杜绝新轮同号单补齐。"""
+    events = [e for e in snap["vf_ledger"] if e["order_id"] == order_id]
+    if round_ is not None:
+        events = [e for e in events if e.get("round") == round_]
+    return events
 
 
 O1 = {"cores": 2, "hugepages": 2, "vf": True,
@@ -161,12 +166,29 @@ def run_script_branch(cli: Client, report: Report, branch: str) -> dict:
     report.check("O2 办结后 O1 仍处于等待回执，互不干扰",
                  o1_still["status"] == "waiting_receipt", o1_still["status"])
 
-    print(f"-- 对 O1 回执 {o1['receipt_id']} 执行 {branch} --")
-    status, payload = cli.resolve(o1["receipt_id"], branch)
+    print(f"-- 对 O1 回执 {o1['receipt_id']} 执行 {branch}（携带发起时轮次 {o1['round']}）--")
+    status, payload = cli.resolve(o1["receipt_id"], branch, round_=o1["round"])
     report.check(f"回执 {branch} 接口返回 200", status == 200 and payload.get("ok"),
                  f"http={status}")
     o1_final = payload["order"]
-    snap = payload.get("state") or cli.state()
+    # 关键修复：只用本次办结回包【自带】的同一时点快照核对，不再回退到
+    # GET /api/state——后者可能取到新申请/重置后的新一轮数据。
+    report.check("成功回包自带同一时点 state（无需补拉，杜绝两轮混用）",
+                 isinstance(payload.get("state"), dict), f"keys={sorted(payload.keys())}")
+    snap = payload["state"]
+    round_ok = (
+        payload.get("round") == o1["round"]
+        and snap.get("round") == o1["round"]
+        and o1_final.get("round") == o1["round"]
+        and payload["receipt"].get("round") == o1["round"]
+    )
+    report.check("回包轮次一致：order/receipt/余量/VF 台账同属本次办结的同一轮",
+                 round_ok,
+                 f"payload.round={payload.get('round')} state.round={snap.get('round')} "
+                 f"order.round={o1_final.get('round')} expect={o1['round']}")
+    report.check("回包快照按【单号+轮次】定位本轮 O1（不拿新轮同号单补齐）",
+                 any(o["id"] == o1["id"] and o.get("round") == o1["round"]
+                     for o in snap["orders"]))
     result["o1_final"] = o1_final
     result["final_free"] = {"z0": free(snap, 0), "z1": free(snap, 1)}
     print(f"   O1 -> status={o1_final['status']}")
@@ -181,7 +203,7 @@ def run_script_branch(cli: Client, report: Report, branch: str) -> dict:
                      f0 == {"cores": 0, "hp": 0, "vf": 0}, str(f0))
         report.check("放行终态 NUMA1 余量 {2核,0页,0VF}",
                      f1 == {"cores": 2, "hp": 0, "vf": 0}, str(f1))
-        evs = vf_events(snap, o1["id"])
+        evs = vf_events(snap, o1["id"], o1["round"])
         has_claim = any(e["action"] == "claim" and e["resource_id"] == "numa0-vf0" for e in evs)
         has_return = any(e["action"] == "return" for e in evs)
         report.check("VF 台账：O1 领取 numa0-vf0 且无归还（持续持有）",
@@ -201,7 +223,7 @@ def run_script_branch(cli: Client, report: Report, branch: str) -> dict:
                      f0 == {"cores": 2, "hp": 2, "vf": 1}, str(f0))
         report.check("拒绝终态 NUMA1={2,0,0}",
                      f1 == {"cores": 2, "hp": 0, "vf": 0}, str(f1))
-        evs = vf_events(snap, o1["id"])
+        evs = vf_events(snap, o1["id"], o1["round"])
         has_claim = any(e["action"] == "claim" and e["resource_id"] == "numa0-vf0" for e in evs)
         has_return = any(e["action"] == "return" and e["resource_id"] == "numa0-vf0" for e in evs)
         report.check("VF 台账：O1 对 numa0-vf0 同时有领取与归还记录",
@@ -214,9 +236,11 @@ def run_script_branch(cli: Client, report: Report, branch: str) -> dict:
     result["o2_final_status"] = o2_final["status"]
 
     # 回执重复操作应冲突
-    status2, payload2 = cli.resolve(o1["receipt_id"], branch)
+    status2, payload2 = cli.resolve(o1["receipt_id"], branch, round_=o1["round"])
     report.check("对已处理回执再次操作返回 409（防重复）", status2 == 409,
                  f"http={status2} error={payload2.get('error')}")
+    report.check("重复操作的 409 标记为 conflict（与跨轮 round_mismatch 区分）",
+                 payload2.get("error_code") == "conflict", str(payload2.get("error_code")))
     report.branches[branch] = result
     return result
 
@@ -268,9 +292,15 @@ def run_after_receipt_contrast(cli: Client, report: Report) -> None:
     report.check("O2 在 O1 回执等待期抢先在 NUMA0 准入",
                  o2["status"] == "admitted" and o2["zone"] == 0, o2["status"])
 
-    status, payload = cli.resolve(o1["receipt_id"], "release")
+    status, payload = cli.resolve(o1["receipt_id"], "release", round_=o1["round"])
+    report.check("after_receipt 回执放行接口 200 且回包自带 state",
+                 status == 200 and isinstance(payload.get("state"), dict), f"http={status}")
     o1f = payload["order"]
     snap = payload["state"]
+    report.check("after_receipt 回包轮次与发起轮一致（未混入其他轮数据）",
+                 payload.get("round") == o1["round"] and snap.get("round") == o1["round"]
+                 and o1f.get("round") == o1["round"],
+                 f"payload={payload.get('round')} state={snap.get('round')} expect={o1['round']}")
     print(f"   O1 放行后 -> {o1f['status']}")
     print(f"   说明：{o1f['reason']}")
     report.check("放行时 NUMA0 核/页已被 O2 拿走 → O1 分配失败",
@@ -281,7 +311,7 @@ def run_after_receipt_contrast(cli: Client, report: Report) -> None:
     report.check("O2 的核/大页仍持有（NUMA0 核 0 / 页 0）",
                  free(snap, 0)["cores"] == 0 and free(snap, 0)["hp"] == 0,
                  str(free(snap, 0)))
-    evs = vf_events(snap, o1["id"])
+    evs = vf_events(snap, o1["id"], o1["round"])
     report.check("VF 台账留下 O1 领取+归还",
                  any(e["action"] == "claim" for e in evs)
                  and any(e["action"] == "return" for e in evs),
@@ -305,6 +335,128 @@ def run_api_negatives(cli: Client, report: Report) -> None:
                  f"http={status}")
 
 
+def run_reject_then_new_order_interleave(cli: Client, report: Report) -> None:
+    """交错场景 E1：回执拒绝（旧单归还）与另一窗口新申请交错，回包不得混算两轮。
+
+    复现缺陷：旧单 O1 回执刚被拒绝、资源刚归还，另一个窗口立刻提交同号段新单；
+    旧实现先办结、另开一次请求取快照，回包里的余量/台账可能取到新单领取后的
+    状态。修复后回执办结与回包快照在引擎同一把锁内取齐，必然是同一时点。
+    """
+    print("\n========== 交错场景 E1：拒绝回执与新申请并发（回包时点一致性） ==========")
+    snap = cli.reset()
+    round0 = snap["round"]
+    o1 = cli.submit(dict(O1))  # O1 扣住回执，占满 NUMA0
+    report.check("E1：O1 受理并处于等待回执",
+                 o1["status"] == "waiting_receipt" and o1["round"] == round0,
+                 f"status={o1['status']} round={o1.get('round')}")
+    rid = o1["receipt_id"]
+
+    # 另一窗口在“拒绝办结”前后紧挨着提交新单（无 VF 小单，拒绝归还后可在 NUMA0 准入）。
+    new_order = {"cores": 1, "hugepages": 1, "vf": False,
+                 "policy": "reserve_first", "hold_receipt": False}
+    status, payload = cli.resolve(rid, "reject", round_=round0)
+    report.check("E1：拒绝接口 200 且回包自带 state", status == 200 and payload.get("ok")
+                 and isinstance(payload.get("state"), dict), f"http={status}")
+    o1_final = payload["order"]
+    bundled = payload["state"]
+    o2 = cli.submit(new_order)
+
+    # 1) 回包必须是拒绝办结那一刻的时点：O1 已归还、且快照里看不到后提交的 O2。
+    report.check("E1：回包内 O1 为 receipt_rejected 且资源清空",
+                 o1_final["status"] == "receipt_rejected" and o1_final["resources"] == [],
+                 o1_final["status"])
+    report.check("E1：回包快照不含办结后才提交的新单（未把新单领取算进本单回包）",
+                 all(o["id"] != o2["id"] for o in bundled["orders"]),
+                 f"bundled_orders={[o['id'] for o in bundled['orders']]} new={o2['id']}")
+    report.check("E1：回包余量是旧单归还后的样例余量 NUMA0={2,2,1}",
+                 free(bundled, 0) == {"cores": 2, "hp": 2, "vf": 1}, str(free(bundled, 0)))
+    evs = vf_events(bundled, o1["id"], round0)
+    report.check("E1：回包 VF 台账只有旧单 O1 的领取+归还，无新单记录",
+                 any(e["action"] == "claim" for e in evs)
+                 and any(e["action"] == "return" for e in evs)
+                 and all(e["order_id"] == o1["id"] and e.get("round") == round0 for e in evs),
+                 "; ".join(f"{e['order_id']}:{e['action']}" for e in evs))
+    report.check("E1：回包 order/receipt/state/round 四处轮次戳记一致",
+                 payload["round"] == round0 and bundled["round"] == round0
+                 and o1_final["round"] == round0 and payload["receipt"]["round"] == round0,
+                 f"{payload.get('round')}/{bundled.get('round')}/{o1_final.get('round')}")
+
+    # 2) 再查当前状态：新单 O2 的领取独立成账，与旧单 O1 的归还互不串账。
+    current = cli.state()
+    report.check("E1：当前状态里 O1 仍为 receipt_rejected，O2 正常 admitted",
+                 next(o for o in current["orders"] if o["id"] == o1["id"])["status"]
+                 == "receipt_rejected"
+                 and o2["status"] == "admitted",
+                 f"o2={o2['status']}")
+    vf_now = vf_events(current, o1["id"], round0)
+    report.check("E1：新单无 VF，VF 台账始终只有 O1 的一领一还（数量守恒）",
+                 len([e for e in vf_now if e["action"] == "claim"]) == 1
+                 and len([e for e in vf_now if e["action"] == "return"]) == 1,
+                 "; ".join(f"{e['action']}:{e['resource_id']}" for e in vf_now))
+    z0 = free(current, 0)
+    report.check("E1：新单领 1 核 1 页后 NUMA0 余量 {1,1,1}（旧单归还量未被重领给旧单）",
+                 z0 == {"cores": 1, "hp": 1, "vf": 1}, str(z0))
+
+
+def run_reset_interleave(cli: Client, report: Report) -> None:
+    """交错场景 E2：回执办结与节点重置交错——跨轮操作被拒，需重跑，不做同号补齐。
+
+    题面允许两种行为：返回原轮完整结果，或提示核对已中断、需要重跑。本实现采用
+    后者：前端/脚本携带发起时轮次，重置后服务端以 409 round_mismatch 拒绝跨轮
+    办结；若重置发生在请求进入之前，则旧回执已不存在，返回 404。
+    """
+    print("\n========== 交错场景 E2：回执办结与节点重置交错（轮次守卫） ==========")
+    snap = cli.reset()
+    round1 = snap["round"]
+    o1 = cli.submit(dict(O1))
+    rid = o1["receipt_id"]
+    report.check("E2：首轮 O1 等待回执，记录发起轮次",
+                 o1["status"] == "waiting_receipt" and o1["round"] == round1,
+                 f"round={o1.get('round')}")
+
+    # 另一窗口重置节点 → 首轮 O1/R1 随重置清空，序号从 O1/R1 重新开始。
+    snap2 = cli.reset()
+    round2 = snap2["round"]
+    report.check("E2：重置后轮次递增且旧订单/回执清空",
+                 round2 == round1 + 1 and snap2["orders"] == [] and snap2["receipts"] == [],
+                 f"round1={round1} round2={round2}")
+
+    # 迟到的旧轮操作（带着旧轮次）→ 409 round_mismatch，提示需要重跑。
+    status, payload = cli.resolve(rid, "reject", round_=round1)
+    report.check("E2：跨轮迟到操作返回 409 round_mismatch（不拿新轮同号 R1 补齐）",
+                 status == 409 and payload.get("error_code") == "round_mismatch",
+                 f"http={status} code={payload.get('error_code')}")
+    report.check("E2：409 回包告知当前轮次，便于调用方重跑",
+                 payload.get("current_round") == round2, str(payload.get("current_round")))
+
+    # 不带轮次的老客户端在重置后操作同号回执：旧回执已不存在 → 404。
+    status, payload = cli.resolve(rid, "release")
+    report.check("E2：重置后旧回执不存在 → 404（不会误操作新轮同号回执）",
+                 status == 404, f"http={status}")
+
+    # 新一轮提交同号 O1/R1 并正常办结：与首轮严格区分，台账只记新轮。
+    o1_new = cli.submit(dict(O1))
+    report.check("E2：新轮同号单独立存在（id 相同但 round 不同）",
+                 o1_new["id"] == o1["id"] and o1_new["round"] == round2
+                 and o1_new["receipt_id"] == rid,
+                 f"id={o1_new['id']} round={o1_new.get('round')}")
+    status, payload = cli.resolve(rid, "release", round_=round2)
+    report.check("E2：新轮回执携带新轮次可正常办结 200", status == 200 and payload.get("ok"),
+                 f"http={status}")
+    bundled = payload["state"]
+    report.check("E2：新轮回包快照只含新轮订单（首轮 O1 不复活、不补齐）",
+                 [o["id"] for o in bundled["orders"]] == [o1_new["id"]]
+                 and all(o.get("round") == round2 for o in bundled["orders"]),
+                 str([(o["id"], o.get("round")) for o in bundled["orders"]]))
+    report.check("E2：新轮 VF 台账只有 claim/confirm、无首轮 return 串入",
+                 [e["action"] for e in bundled["vf_ledger"]] == ["claim", "confirm"],
+                 str([e["action"] for e in bundled["vf_ledger"]]))
+    report.check("E2：新轮回包轮次戳记一致",
+                 payload["round"] == round2 and bundled["round"] == round2
+                 and payload["receipt"]["round"] == round2,
+                 f"{payload.get('round')}/{bundled.get('round')}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="NUMA 准入演练端到端核对")
     parser.add_argument("--base-url", default="http://127.0.0.1:8000")
@@ -320,6 +472,8 @@ def main() -> int:
         run_script_branch(cli, report, "reject")
         run_zone_shortage(cli, report)
         run_after_receipt_contrast(cli, report)
+        run_reject_then_new_order_interleave(cli, report)
+        run_reset_interleave(cli, report)
     except Exception as exc:  # 连接失败等
         print(f"\n[FATAL] 演练脚本无法继续：{type(exc).__name__}: {exc}")
         print("请先启动服务：python3 -m app.server  或  docker compose up --build")

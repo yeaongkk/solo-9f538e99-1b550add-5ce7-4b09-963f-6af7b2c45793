@@ -97,6 +97,14 @@ class ConflictError(EngineError):
     """当前状态不允许该操作，例如对已处理的回执再次放行（HTTP 409）。"""
 
 
+class RoundMismatchError(ConflictError):
+    """请求携带的轮次与当前节点轮次不一致（HTTP 409）。
+
+    典型场景：A 窗口对旧轮回执发起办结后、回包取齐前，另一窗口重置了节点；
+    旧轮的订单/回执已随重置失效，不能用新轮同号单补齐，应提示核对已中断、需要重跑。
+    """
+
+
 def _now() -> str:
     """本地时区的秒级时间戳，仅用于演练展示。"""
     return datetime.now().astimezone().isoformat(timespec="seconds")
@@ -173,6 +181,9 @@ class NumaDrillEngine:
             self._receipt_seq = 0
             self._event_seq = 0
             self.reset_count = getattr(self, "reset_count", 0) + 1
+            # “轮次”就是节点重置次数：每次重置开新一轮，订单/回执/台账事件都带
+            # round 戳记，跨轮的同号单（如两轮都有 O1/R1）可据此区分，绝不混用。
+            self.round = self.reset_count
 
             totals = "；".join(
                 f"NUMA{z['index']}：{z['cores_total']}核/{z['hp_total']}大页/{z['vf_total']}VF"
@@ -191,6 +202,7 @@ class NumaDrillEngine:
         event = {
             "seq": self._event_seq,
             "ts": _now(),
+            "round": self.round,
             "order_id": order_id,
             "kind": kind,
             "kind_text": KIND_LABEL.get(kind, "系统"),
@@ -328,6 +340,7 @@ class NumaDrillEngine:
     def _public_order(order: dict) -> dict:
         return {
             "id": order["id"],
+            "round": order["round"],
             "seq": order["seq"],
             "created_at": order["created_at"],
             "demand": dict(order["demand"]),
@@ -346,6 +359,7 @@ class NumaDrillEngine:
     def _public_receipt(receipt: dict) -> dict:
         return {
             "id": receipt["id"],
+            "round": receipt["round"],
             "order_id": receipt["order_id"],
             "vf_ids": list(receipt["vf_ids"]),
             "status": receipt["status"],
@@ -376,6 +390,7 @@ class NumaDrillEngine:
             oid = f"O{self._order_seq}"
             order = {
                 "id": oid,
+                "round": self.round,
                 "seq": self._order_seq,
                 "created_at": _now(),
                 "demand": {KIND_CORES: cores, KIND_HP: hugepages, KIND_VF: vf},
@@ -422,6 +437,7 @@ class NumaDrillEngine:
                 rstatus = RECEIPT_HELD if hold_receipt else RECEIPT_APPROVED
                 receipt = {
                     "id": rid,
+                    "round": self.round,
                     "order_id": oid,
                     "vf_ids": vf_ids,
                     "status": rstatus,
@@ -486,84 +502,129 @@ class NumaDrillEngine:
             return self._public_order(order)
 
     # ------------------------------------------------------------- 回执操作
-    def resolve_receipt(self, receipt_id: str, action: str) -> tuple[dict, dict]:
-        """对扣住的回执执行 release（放行）或 reject（拒绝）。"""
+    def _resolve_receipt_locked(self, receipt_id: str, action: str) -> tuple[dict, dict]:
+        """对扣住的回执执行 release（放行）或 reject（拒绝）；调用方须持锁。
+
+        关键正确性约束：本方法只在锁内修改订单/回执/余量/台账，返回的订单与
+        回执视图就是“本次办结那一刻”的结果，调用方应在【同一把锁内】紧接着取
+        快照（见 resolve_receipt_with_snapshot），保证回包中的订单、回执、两区
+        余量、VF 领还记录对应同一时点，不会被并发的新申请或重置插进两轮数据。
+        """
         if action not in ("release", "reject"):
             raise ValidationError(f"回执动作只能是 release/reject，收到：{action!r}")
-        with self._lock:
-            receipt = self.receipts.get(receipt_id)
-            if receipt is None:
-                raise NotFoundError(f"回执不存在：{receipt_id}")
-            if receipt["status"] != RECEIPT_HELD:
-                raise ConflictError(
-                    f"回执 {receipt_id} 当前状态为「{RECEIPT_TEXT[receipt['status']]}」，"
-                    f"不能重复操作；每张扣住的回执只能放行或拒绝一次。"
-                )
-            order = self.orders[receipt["order_id"]]
-            zone_name = self.zones[order["zone"]]["name"] if order["zone"] is not None else "?"
+        receipt = self.receipts.get(receipt_id)
+        if receipt is None:
+            raise NotFoundError(f"回执不存在：{receipt_id}")
+        if receipt["status"] != RECEIPT_HELD:
+            raise ConflictError(
+                f"回执 {receipt_id} 当前状态为「{RECEIPT_TEXT[receipt['status']]}」，"
+                f"不能重复操作；每张扣住的回执只能放行或拒绝一次。"
+            )
+        order = self.orders[receipt["order_id"]]
+        zone_name = self.zones[order["zone"]]["name"] if order["zone"] is not None else "?"
 
-            if action == "release":
-                receipt["status"] = RECEIPT_APPROVED
-                receipt["resolved_at"] = _now()
-                receipt["note"] = "演练操作：放行回执，设备插件分配生效"
-                self._event(order["id"], "receipt", receipt_id, order["zone"],
-                            "receipt_release", detail=f"回执 {receipt_id} 被放行")
-                if order["policy"] == POLICY_RESERVE_FIRST:
-                    self._admit(
-                        order,
-                        f"回执 {receipt_id} 已放行；{zone_name} 内本单预留的核/大页/VF "
-                        f"全部转为正式分配，同区资源领齐，Pod 准入。",
-                    )
-                else:
-                    # 放行时才真正分配核/大页；若期间该区被其他单占满则失败回滚（含 VF）。
-                    self._allocate_cpu_hp_after_receipt(order)
-            else:
-                receipt["status"] = RECEIPT_REJECTED
-                receipt["resolved_at"] = _now()
-                receipt["note"] = "演练操作：拒绝回执，设备插件分配作废"
-                self._event(order["id"], "receipt", receipt_id, order["zone"],
-                            "receipt_reject", detail=f"回执 {receipt_id} 被拒绝")
-                self._rollback(
-                    order, STATUS_RECEIPT_REJECTED,
-                    f"设备插件回执 {receipt_id} 被拒绝，本单分配作废；"
-                    f"已领取/预留的核、大页、VF 已全部归还各区余量。",
+        if action == "release":
+            receipt["status"] = RECEIPT_APPROVED
+            receipt["resolved_at"] = _now()
+            receipt["note"] = "演练操作：放行回执，设备插件分配生效"
+            self._event(order["id"], "receipt", receipt_id, order["zone"],
+                        "receipt_release", detail=f"回执 {receipt_id} 被放行")
+            if order["policy"] == POLICY_RESERVE_FIRST:
+                self._admit(
+                    order,
+                    f"回执 {receipt_id} 已放行；{zone_name} 内本单预留的核/大页/VF "
+                    f"全部转为正式分配，同区资源领齐，Pod 准入。",
                 )
-            return self._public_order(order), self._public_receipt(receipt)
+            else:
+                # 放行时才真正分配核/大页；若期间该区被其他单占满则失败回滚（含 VF）。
+                self._allocate_cpu_hp_after_receipt(order)
+        else:
+            receipt["status"] = RECEIPT_REJECTED
+            receipt["resolved_at"] = _now()
+            receipt["note"] = "演练操作：拒绝回执，设备插件分配作废"
+            self._event(order["id"], "receipt", receipt_id, order["zone"],
+                        "receipt_reject", detail=f"回执 {receipt_id} 被拒绝")
+            self._rollback(
+                order, STATUS_RECEIPT_REJECTED,
+                f"设备插件回执 {receipt_id} 被拒绝，本单分配作废；"
+                f"已领取/预留的核、大页、VF 已全部归还各区余量。",
+            )
+        return self._public_order(order), self._public_receipt(receipt)
+
+    def resolve_receipt(self, receipt_id: str, action: str) -> tuple[dict, dict]:
+        """对扣住的回执执行 release/reject，返回订单与回执视图（兼容旧调用）。"""
+        with self._lock:
+            return self._resolve_receipt_locked(receipt_id, action)
+
+    def resolve_receipt_with_snapshot(self, receipt_id: str, action: str,
+                                      expected_round: int | None = None) -> dict:
+        """办结回执并在【同一把锁内】取回包快照——回执接口的主入口。
+
+        返回 {"order", "receipt", "state", "round"}，四者严格对应本次办结的
+        同一时点：锁内先做轮次校验，再办结，最后取快照，期间任何新申请/重置
+        都无法插入，因此回包不可能把旧单归还的资源与新单领取混算。
+
+        expected_round 为调用方发起操作时看到的轮次：
+          * 与当前轮不一致 → RoundMismatchError（HTTP 409），提示核对已中断、
+            需要重跑；
+          * 为 None（老客户端不带轮次）→ 不做轮次拦截，仍保证回包时点一致。
+        若在调用进入前节点已被重置，旧回执已不存在，按 404 处理。
+        """
+        with self._lock:
+            current_round = self.round
+            if expected_round is not None and int(expected_round) != current_round:
+                raise RoundMismatchError(
+                    f"回执 {receipt_id} 的操作基于第 {expected_round} 轮节点，"
+                    f"但当前已是第 {current_round} 轮（节点已重置）；旧轮回执结果"
+                    f"只供原轮核对，本次核对已中断，请在新一轮重新提交并重跑。"
+                )
+            order, receipt = self._resolve_receipt_locked(receipt_id, action)
+            state = self._snapshot_locked()
+            # 双保险：回包内各处轮次戳记必须一致，且属于当前轮。
+            assert order["round"] == receipt["round"] == current_round
+            assert state["round"] == current_round
+            return {"order": order, "receipt": receipt,
+                    "state": state, "round": current_round}
 
     # ------------------------------------------------------------- 全量快照
+    def _snapshot_locked(self) -> dict:
+        """组装全量快照；调用方须持锁，保证快照与刚完成的写操作在同一时点。"""
+        zones_view = []
+        for zone in self.zones:
+            zones_view.append({
+                "index": zone["index"],
+                "name": zone["name"],
+                "totals": {
+                    KIND_CORES: zone["cores_total"],
+                    KIND_HP: zone["hp_total"],
+                    KIND_VF: zone["vf_total"],
+                },
+                "free": self._free_counts(zone),
+                "resources": {
+                    KIND_CORES: [
+                        {"id": rid, "owner": self.owners[rid]} for rid in zone["core_ids"]
+                    ],
+                    KIND_HP: [
+                        {"id": rid, "owner": self.owners[rid]} for rid in zone["hp_ids"]
+                    ],
+                    KIND_VF: [
+                        {"id": rid, "owner": self.owners[rid]} for rid in zone["vf_ids"]
+                    ],
+                },
+            })
+        return {
+            "service": "numa-admission-drill",
+            "server_time": _now(),
+            "round": self.round,
+            "reset_count": self.reset_count,
+            "config": copy.deepcopy(self.config),
+            "zones": zones_view,
+            "orders": [self._public_order(o) for o in self.orders.values()],
+            "receipts": [self._public_receipt(r) for r in self.receipts.values()],
+            "ledger": list(self.ledger),
+            "vf_ledger": [e for e in self.ledger if e["kind"] == KIND_VF],
+        }
+
     def snapshot(self) -> dict:
         with self._lock:
-            zones_view = []
-            for zone in self.zones:
-                zones_view.append({
-                    "index": zone["index"],
-                    "name": zone["name"],
-                    "totals": {
-                        KIND_CORES: zone["cores_total"],
-                        KIND_HP: zone["hp_total"],
-                        KIND_VF: zone["vf_total"],
-                    },
-                    "free": self._free_counts(zone),
-                    "resources": {
-                        KIND_CORES: [
-                            {"id": rid, "owner": self.owners[rid]} for rid in zone["core_ids"]
-                        ],
-                        KIND_HP: [
-                            {"id": rid, "owner": self.owners[rid]} for rid in zone["hp_ids"]
-                        ],
-                        KIND_VF: [
-                            {"id": rid, "owner": self.owners[rid]} for rid in zone["vf_ids"]
-                        ],
-                    },
-                })
-            return {
-                "service": "numa-admission-drill",
-                "server_time": _now(),
-                "reset_count": self.reset_count,
-                "config": copy.deepcopy(self.config),
-                "zones": zones_view,
-                "orders": [self._public_order(o) for o in self.orders.values()],
-                "receipts": [self._public_receipt(r) for r in self.receipts.values()],
-                "ledger": list(self.ledger),
-                "vf_ledger": [e for e in self.ledger if e["kind"] == KIND_VF],
-            }
+            return self._snapshot_locked()

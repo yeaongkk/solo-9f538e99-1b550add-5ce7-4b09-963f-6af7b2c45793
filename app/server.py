@@ -23,6 +23,7 @@ from .numa_engine import (
     ConflictError,
     NotFoundError,
     NumaDrillEngine,
+    RoundMismatchError,
     ValidationError,
 )
 
@@ -89,15 +90,34 @@ def reject_receipt(receipt_id: str):
 
 
 def _resolve(receipt_id: str, action: str):
+    # 可选 round：前端/演练脚本提交操作时所见的节点轮次。节点在操作前后被重置
+    # 时，旧轮回执已失效，返回 409 提示核对已中断、需要重跑，而不是拿新轮同号
+    # 单补齐。老客户端不带 round 时不拦截，仍由引擎保证回包时点一致。
+    data = request.get_json(silent=True)
+    expected_round = None
+    if isinstance(data, dict) and data.get("round") is not None:
+        try:
+            expected_round = int(data.get("round"))
+        except (TypeError, ValueError):
+            return jsonify(ok=False, error_code="bad_round",
+                           error=f"round 必须是整数，收到：{data.get('round')!r}"), 400
     try:
-        order, receipt = engine.resolve_receipt(receipt_id, action)
+        result = engine.resolve_receipt_with_snapshot(
+            receipt_id, action, expected_round=expected_round)
+    except RoundMismatchError as exc:
+        return jsonify(ok=False, error_code="round_mismatch",
+                       error=str(exc), current_round=engine.snapshot()["round"]), 409
     except NotFoundError as exc:
-        return jsonify(ok=False, error=str(exc)), 404
+        return jsonify(ok=False, error_code="not_found", error=str(exc)), 404
     except ConflictError as exc:
-        return jsonify(ok=False, error=str(exc)), 409
+        return jsonify(ok=False, error_code="conflict", error=str(exc)), 409
     except ValidationError as exc:
-        return jsonify(ok=False, error=str(exc)), 400
-    return jsonify(ok=True, order=order, receipt=receipt, state=engine.snapshot())
+        return jsonify(ok=False, error_code="bad_request", error=str(exc)), 400
+    # 成功回包字段保持兼容：ok/order/receipt/state 原样保留，另加 round 戳记；
+    # state 与 order/receipt 在引擎同一把锁内取齐，对应本次办结的同一时点。
+    return jsonify(ok=True, round=result["round"],
+                   order=result["order"], receipt=result["receipt"],
+                   state=result["state"])
 
 
 if __name__ == "__main__":

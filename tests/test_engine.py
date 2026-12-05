@@ -10,6 +10,7 @@ from app.numa_engine import (
     ConflictError,
     NumaDrillEngine,
     NotFoundError,
+    RoundMismatchError,
     ValidationError,
     STATUS_ADMITTED,
     STATUS_FAILED,
@@ -251,6 +252,140 @@ class EngineDrillTests(unittest.TestCase):
             {STATUS_ADMITTED, STATUS_FAILED, STATUS_RECEIPT_REJECTED, STATUS_WAITING}))
         # 不应有遗留 waiting（所有 held 都被 resolve）
         self.assertFalse(any(o["status"] == STATUS_WAITING for o in snap["orders"]))
+
+
+class RoundAndPointInTimeTests(unittest.TestCase):
+    """轮次（重置代次）与回执回包同一时点语义——本次缺陷修复的回归用例。"""
+
+    def setUp(self):
+        self.engine = NumaDrillEngine()
+
+    def test_round_stamped_on_orders_receipts_events_and_snapshot(self):
+        e = self.engine
+        self.assertEqual(e.round, 1)
+        o = e.submit_order(2, 2, 1, POLICY_RESERVE_FIRST, hold_receipt=True)
+        self.assertEqual(o["round"], 1)
+        receipt = e.receipts[o["receipt_id"]]
+        self.assertEqual(receipt["round"], 1)
+        snap = e.snapshot()
+        self.assertEqual(snap["round"], 1)
+        self.assertEqual(snap["reset_count"], 1)
+        self.assertTrue(all(ev["round"] == 1 for ev in snap["ledger"]))
+        # 重置后开新一轮：同号单/回执靠 round 区分。
+        e.reset()
+        self.assertEqual(e.round, 2)
+        o2 = e.submit_order(2, 2, 1, POLICY_RESERVE_FIRST, hold_receipt=True)
+        self.assertEqual(o2["id"], o["id"])  # 序号重新计数，同号 O1/R1
+        self.assertEqual(o2["round"], 2)
+        self.assertEqual(e.receipts[o2["receipt_id"]]["round"], 2)
+        self.assertTrue(all(ev["round"] == 2 for ev in e.snapshot()["ledger"]))
+
+    def test_resolve_with_snapshot_is_coherent_point_in_time(self):
+        e = self.engine
+        o1 = e.submit_order(2, 2, 1, POLICY_RESERVE_FIRST, hold_receipt=True)
+        result = e.resolve_receipt_with_snapshot(o1["receipt_id"], "reject")
+        # 回包四要素同轮、同一时点。
+        self.assertEqual(result["round"], 1)
+        self.assertEqual(result["order"]["round"], 1)
+        self.assertEqual(result["receipt"]["round"], 1)
+        self.assertEqual(result["state"]["round"], 1)
+        self.assertEqual(result["order"]["status"], STATUS_RECEIPT_REJECTED)
+        # 回包快照与订单视图一致：资源已清空、余量恢复样例。
+        self.assertEqual(result["order"]["resources"], [])
+        self.assertEqual(e._free_counts(e.zones[0]),
+                         {"cores": 2, "hugepages": 2, "vf": 1})
+        vf = [ev for ev in result["state"]["vf_ledger"]
+              if ev["order_id"] == o1["id"] and ev["round"] == 1]
+        self.assertTrue(any(ev["action"] == "claim" for ev in vf))
+        self.assertTrue(any(ev["action"] == "return" for ev in vf))
+
+    def test_round_guard_rejects_cross_round_resolve(self):
+        e = self.engine
+        o1 = e.submit_order(2, 2, 1, POLICY_RESERVE_FIRST, hold_receipt=True)
+        rid = o1["receipt_id"]
+        e.reset()  # 进入第 2 轮，旧 R1 已不存在
+        # 带着旧轮次来办结 → RoundMismatchError（ConflictError 子类 → HTTP 409）。
+        with self.assertRaises(RoundMismatchError):
+            e.resolve_receipt_with_snapshot(rid, "reject", expected_round=1)
+        # 引擎状态未被异常路径改动。
+        self.assertEqual(e.round, 2)
+        self.assertEqual(e.receipts, {})
+        # 新轮同号回执与旧轮互不干扰。
+        o1_new = e.submit_order(2, 2, 1, POLICY_RESERVE_FIRST, hold_receipt=True)
+        self.assertEqual(o1_new["receipt_id"], rid)
+        result = e.resolve_receipt_with_snapshot(rid, "release", expected_round=2)
+        self.assertEqual(result["order"]["status"], STATUS_ADMITTED)
+        self.assertEqual(result["round"], 2)
+        # 新轮台账里没有首轮的 return 事件串入。
+        actions = [ev["action"] for ev in result["state"]["vf_ledger"]]
+        self.assertEqual(actions, ["claim", "confirm"])
+
+    def test_guard_without_round_still_resolves_and_unknown_receipt_404(self):
+        e = self.engine
+        o1 = e.submit_order(2, 2, 1, POLICY_RESERVE_FIRST, hold_receipt=True)
+        # 不带轮次（老客户端）：不拦截，正常办结。
+        result = e.resolve_receipt_with_snapshot(o1["receipt_id"], "release")
+        self.assertEqual(result["order"]["status"], STATUS_ADMITTED)
+        # 重置后不带轮次操作旧回执 → 404（旧回执已清空）。
+        e.reset()
+        with self.assertRaises(NotFoundError):
+            e.resolve_receipt_with_snapshot(o1["receipt_id"], "release")
+
+    def test_reject_then_new_order_never_mixes_two_rounds_of_accounting(self):
+        """缺陷主场景：拒绝归还与新申请交错时，回包只反映本次办结时点。"""
+        e = self.engine
+        o1 = e.submit_order(2, 2, 1, POLICY_RESERVE_FIRST, hold_receipt=True)
+        # 模拟“拒绝办结”与“新单提交”紧挨着发生：先取办结回包。
+        result = e.resolve_receipt_with_snapshot(o1["receipt_id"], "reject")
+        bundled = result["state"]
+        # 新单在办结之后才提交。
+        o2 = e.submit_order(1, 1, 0)
+        self.assertEqual(o2["status"], STATUS_ADMITTED)
+        # 回包快照定格在办结时点：看不到 O2，余量是归还后的样例值。
+        self.assertEqual([o["id"] for o in bundled["orders"]], [o1["id"]])
+        self.assertEqual(bundled["zones"][0]["free"],
+                         {"cores": 2, "hugepages": 2, "vf": 1})
+        # 当前实时状态则反映 O2 已领取，两者不串账。
+        snap_now = e.snapshot()
+        self.assertEqual(snap_now["zones"][0]["free"],
+                         {"cores": 1, "hugepages": 1, "vf": 1})
+        vf = [ev for ev in snap_now["vf_ledger"] if ev["order_id"] == o1["id"]]
+        self.assertEqual(sorted(ev["action"] for ev in vf), ["claim", "return"])
+
+    def test_concurrent_resolve_and_submits_keep_snapshot_invariants(self):
+        """20 线程并发：回执办结与新申请交错，每个回包/快照都守恒且同轮。"""
+        e = NumaDrillEngine()
+        errors = []
+
+        def worker(idx):
+            try:
+                order = e.submit_order(1, 1, 1, POLICY_RESERVE_FIRST, hold_receipt=True)
+                if order["status"] == STATUS_WAITING:
+                    result = e.resolve_receipt_with_snapshot(
+                        order["receipt_id"], "release" if idx % 2 else "reject",
+                        expected_round=order["round"],
+                    )
+                    state = result["state"]
+                    # 不变量：回包快照轮次与订单轮次一致。
+                    assert state["round"] == order["round"] == result["round"]
+                    # 不变量：每区 余量+占用 == 总量。
+                    for z in state["zones"]:
+                        for kind in ("cores", "hugepages", "vf"):
+                            occupied = sum(1 for r in z["resources"][kind] if r["owner"])
+                            assert z["free"][kind] + occupied == z["totals"][kind]
+            except Exception as exc:  # noqa: BLE001 - 测试里收集线程异常
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(20)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        # 全局守恒：VF 全节点仅 1 个，任意时刻 owner 至多一个订单。
+        vf_owners = [owner for rid, owner in e.owners.items()
+                     if rid.endswith("vf0") and owner is not None]
+        self.assertLessEqual(len(vf_owners), 1)
 
 
 if __name__ == "__main__":

@@ -61,7 +61,11 @@ async function apiPost(path, body) {
   });
   const data = await resp.json().catch(() => null);
   if (!resp.ok || (data && data.ok === false)) {
-    throw new Error(data?.error || `HTTP ${resp.status}`);
+    const err = new Error(data?.error || `HTTP ${resp.status}`);
+    err.status = resp.status;
+    err.errorCode = data?.error_code || null;
+    err.currentRound = data?.current_round ?? null;
+    throw err;
   }
   return data;
 }
@@ -154,7 +158,7 @@ function renderOrders(snapshot) {
     const [badgeCls, badgeText] = STATUS_META[o.status] || ["badge-wait", o.status];
     const receipt = o.receipt_id ? receiptById.get(o.receipt_id) : null;
     const receiptHtml = receipt
-      ? `<div class="receipt-cell">${esc(receipt.id)}</div>
+      ? `<div class="receipt-cell">${esc(receipt.id)}<span class="round-tag" title="回执所属轮次">第${esc(receipt.round)}轮</span></div>
          <span class="badge ${RECEIPT_META[receipt.status]?.[0] || ""}">${esc(RECEIPT_META[receipt.status]?.[1] || receipt.status_text)}</span>`
       : `<span class="muted">无回执</span>`;
     const resHtml = o.resources.length
@@ -175,7 +179,7 @@ function renderOrders(snapshot) {
     }
     return `
       <tr>
-        <td><strong>${esc(o.id)}</strong><br><span class="muted mono" style="font-family:var(--mono);font-size:11px">${hhmmss(o.created_at)}</span></td>
+        <td><strong>${esc(o.id)}</strong> <span class="round-tag" title="订单所属节点轮次（重置 +1）">第${esc(o.round)}轮</span><br><span class="muted mono" style="font-family:var(--mono);font-size:11px">${hhmmss(o.created_at)}</span></td>
         <td class="demand-cell">核 ×${o.demand.cores}<br>大页 ×${o.demand.hugepages}<br>${o.demand.vf ? "VF ×1" : "无 VF"}</td>
         <td><span title="${esc(o.policy_text)}">${o.policy === "reserve_first" ? "先预留" : "回执后分配"}</span></td>
         <td>${receiptHtml}</td>
@@ -205,7 +209,7 @@ function renderVfLedger(snapshot) {
   tbody.innerHTML = events.map((e) => `
     <tr>
       <td class="mono">${esc(hhmmss(e.ts))}</td>
-      <td><strong>${esc(e.order_id || "—")}</strong></td>
+      <td><strong>${esc(e.order_id || "—")}</strong>${e.round ? `<br><span class="round-tag">第${esc(e.round)}轮</span>` : ""}</td>
       <td class="mono">${esc(e.resource_id || "—")}</td>
       <td>${e.zone === null || e.zone === undefined ? "—" : `NUMA${e.zone}`}</td>
       <td>${actionBadge(e.action)}</td>
@@ -245,8 +249,32 @@ function renderAll(snapshot) {
   renderOrders(snapshot);
   renderVfLedger(snapshot);
   renderFullLedger(snapshot);
+  updateRoundBadge(snapshot);
   $("#server-time").textContent = snapshot.server_time ? snapshot.server_time.slice(11, 19) : "";
   $("#poll-dot").classList.remove("err");
+}
+
+/* 当前节点轮次（= 重置次数）。所有回执操作都带上发起时的轮次，跨轮结果只供原轮核对。 */
+function currentRound() {
+  return state?.round ?? state?.reset_count ?? null;
+}
+function updateRoundBadge(snapshot) {
+  const badge = $("#round-badge");
+  if (!badge) return;
+  const round = snapshot.round ?? snapshot.reset_count;
+  if (round === undefined || round === null) {
+    badge.textContent = "第 – 轮";
+    badge.classList.remove("stale");
+    return;
+  }
+  badge.textContent = `第 ${round} 轮`;
+  badge.classList.remove("stale");
+}
+/* 回包轮次与画面当前轮次是否一致；服务端字段缺失时不做误判（向后兼容）。 */
+function isStaleRound(payload) {
+  const pr = payload?.round ?? payload?.state?.round ?? null;
+  const cur = currentRound();
+  return pr !== null && cur !== null && pr !== cur;
 }
 
 async function refresh() {
@@ -354,17 +382,37 @@ $("#orders-tbody").addEventListener("click", async (e) => {
   const btn = e.target.closest("button[data-action]");
   if (!btn || btn.disabled) return;
   const { rid, action } = btn.dataset;
+  // 记住发起操作时画面所在的轮次：回包若属于更旧的轮次，只能供原轮核对，
+  // 不能覆盖已经切到新一轮的画面。
+  const roundAtSubmit = currentRound();
   btn.disabled = true;
   try {
-    const data = await apiPost(`/api/receipts/${encodeURIComponent(rid)}/${action}`, {});
-    state = data.state || await apiGet("/api/state");
-    renderAll(state);
+    const data = await apiPost(`/api/receipts/${encodeURIComponent(rid)}/${action}`,
+      roundAtSubmit === null ? {} : { round: roundAtSubmit });
     const label = action === "release" ? "放行" : "拒绝";
+    if (isStaleRound(data)) {
+      // 画面已切到新轮：迟到的旧轮结果只作原轮核对提示，不覆盖当前画面。
+      const staleRound = data.round ?? data.state?.round;
+      toast(`回执 ${rid} 的${label}结果属于第 ${staleRound} 轮（旧轮），`
+        + `画面已在第 ${currentRound()} 轮；该结果只供原轮核对，未改动当前画面。`, "err");
+      $("#round-badge").classList.add("stale");
+      await refresh();
+      return;
+    }
+    // 同轮回包：order/receipt/state 由服务端在同一时点取齐，直接渲染，不再补拉。
+    state = data.state;
+    renderAll(state);
     toast(`回执 ${rid} 已${label} → ${data.order.id}：${data.order.status_text}`,
       data.order.status === "admitted" ? "ok" : "err");
   } catch (err) {
-    toast(`操作失败：${err.message}`, "err");
-    btn.disabled = false;
+    if (err.errorCode === "round_mismatch") {
+      toast(`节点已重置到第 ${err.currentRound ?? "新"} 轮，回执 ${rid} 的核对已中断，请在新一轮重跑。`, "err");
+      $("#round-badge").classList.add("stale");
+      await refresh();
+    } else {
+      toast(`操作失败：${err.message}`, "err");
+      btn.disabled = false;
+    }
   }
 });
 
@@ -445,11 +493,28 @@ async function runDrill(branch) {
     allPass &= drillCheck(o1Still.status === "waiting_receipt", "O2 办结后 O1 仍在等待回执，状态未被干扰");
     state = snap; renderAll(snap);
 
-    drillLog(`步骤3：对 O1 回执 ${o1.receipt_id} 执行【${branchCn}】`);
-    const resolved = await apiPost(`/api/receipts/${o1.receipt_id}/${branch}`, {});
+    drillLog(`步骤3：对 O1 回执 ${o1.receipt_id} 执行【${branchCn}】（携带发起时轮次 ${o1.round}）`);
+    let resolved;
+    try {
+      resolved = await apiPost(`/api/receipts/${o1.receipt_id}/${branch}`, { round: o1.round });
+    } catch (err) {
+      if (err.errorCode === "round_mismatch") {
+        allPass = false;
+        drillCheck(false, `节点已切换到第 ${err.currentRound ?? "新"} 轮，回执核对已中断，需要重跑（服务端已拒绝跨轮操作）`);
+        throw err;
+      }
+      throw err;
+    }
     const o1Final = resolved.order;
-    snap = resolved.state || await apiGet("/api/state");
+    // 只用本次办结回包自带的同一时点快照核对，绝不再 GET 新轮数据补齐。
+    snap = resolved.state;
     state = snap; renderAll(snap);
+    allPass &= drillCheck(resolved.round === o1.round && snap.round === o1.round
+      && o1Final.round === o1.round && resolved.receipt.round === o1.round,
+      `回包轮次一致：订单/回执/两区余量/VF 台账均属第 ${o1.round} 轮本次办结时点（未混入新轮数据）`);
+    allPass &= drillCheck(
+      snap.orders.some((o) => o.id === o1.id && o.round === o1.round),
+      "回包快照内的 O1 按【单号+轮次】匹配为本轮订单，不拿新轮同号单补齐");
     drillLog(`  → O1 终态：${o1Final.status_text}`);
     drillLog(`  → 说明：${o1Final.reason}`, o1Final.status === "admitted" ? "ok" : "warn");
 
@@ -463,7 +528,7 @@ async function runDrill(branch) {
       allPass &= drillCheck(
         JSON.stringify(f1) === JSON.stringify({ cores: 2, hp: 0, vf: 0 }),
         `放行分支终态 NUMA1 余量={${f1.cores}核,${f1.hp}页,${f1.vf}VF}，期望 {2,0,0}`);
-      const vfEvents = snap.vf_ledger.filter((e) => e.order_id === o1.id);
+      const vfEvents = snap.vf_ledger.filter((e) => e.order_id === o1.id && e.round === o1.round);
       const hasClaim = vfEvents.some((e) => e.action === "claim" && e.resource_id === "numa0-vf0");
       const hasReturn = vfEvents.some((e) => e.action === "return");
       allPass &= drillCheck(hasClaim && !hasReturn, "VF 台账：O1 有 numa0-vf0 领取记录、无归还记录（一直持有）");
@@ -474,7 +539,7 @@ async function runDrill(branch) {
         JSON.stringify(f0) === JSON.stringify({ cores: 2, hp: 2, vf: 1 })
         && JSON.stringify(f1) === JSON.stringify({ cores: 2, hp: 0, vf: 0 }),
         `拒绝分支终态余量恢复样例：NUMA0={${f0.cores},${f0.hp},${f0.vf}}，NUMA1={${f1.cores},${f1.hp},${f1.vf}}`);
-      const vfEvents = snap.vf_ledger.filter((e) => e.order_id === o1.id);
+      const vfEvents = snap.vf_ledger.filter((e) => e.order_id === o1.id && e.round === o1.round);
       const hasClaim = vfEvents.some((e) => e.action === "claim" && e.resource_id === "numa0-vf0");
       const hasReturn = vfEvents.some((e) => e.action === "return" && e.resource_id === "numa0-vf0");
       allPass &= drillCheck(hasClaim && hasReturn, "VF 台账：O1 对 numa0-vf0 同时有领取与归还记录");

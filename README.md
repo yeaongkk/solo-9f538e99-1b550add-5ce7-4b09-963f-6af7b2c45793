@@ -25,7 +25,7 @@ docker compose up --build
 > 本仓库的验证环境没有安装/启动 Docker 守护进程（`docker: command not found`，无
 > `/var/run/docker.sock`），因此镜像构建与 `compose up` 未能在该沙箱内实跑；
 > 已用与 Dockerfile 完全相同的启动命令 `python -m gunicorn -w 1 --threads 8
-> -b 0.0.0.0:8000 app.server:app` 在本地验证（49/49 演练核对通过），
+> -b 0.0.0.0:8000 app.server:app` 在本地验证（79/79 演练核对通过），
 > 并用 PyYAML 校验了 `docker-compose.yml` 结构。
 
 ### 方式 B：本地直接运行
@@ -56,7 +56,7 @@ python3 -m unittest discover -s tests -v
 bash scripts/verify.sh          # 默认端口 8000，可传参：bash scripts/verify.sh 8010
 ```
 
-本次交付前该脚本实测：15/15 测试通过、演练 **49/49** 核对项通过、退出码 0。
+本次交付前该脚本实测：24/24 测试通过、演练 **79/79** 核对项通过、退出码 0。
 
 ## 2. 样例节点与演练剧本
 
@@ -135,8 +135,9 @@ bash scripts/verify.sh          # 默认端口 8000，可传参：bash scripts/v
 - **失败归还**：`_rollback` 遍历本单 `resources`，凡 owner 仍是本单的资源一律清空
   并写 `return` 事件，订单资源列表清空。拒绝回执、容量失败后的二次分配失败都走同一路径。
 - **台账**：`ledger` 记录每次 `claim/return/confirm/receipt_created/receipt_release/
-  receipt_reject/submit/admit/rollback/capacity_denied/node_reset`；页面单独抽取
-  `vf_ledger` 展示 VF 领还记录，另有完整事件流可展开。
+  receipt_reject/submit/admit/rollback/capacity_denied/node_reset`，每条事件带
+  `round` 轮次戳记；页面单独抽取 `vf_ledger` 展示 VF 领还记录（同样带轮次），
+  另有完整事件流可展开。
 - **前端**：每秒轮询 `/api/state` 重绘两区资源 chip（空闲虚线灰 / 预留琥珀 / 正式
   分配蓝，chip 上带 owner 单号）、订单表（状态徽章、分配区、资源明细、逐单原因、
   回执操作按钮）、VF 台账与事件流；左栏「运行：放行/拒绝分支」会在浏览器里复现
@@ -148,25 +149,64 @@ bash scripts/verify.sh          # 默认端口 8000，可传参：bash scripts/v
 |---|---|
 | `GET /` | 演练控制台页面 |
 | `GET /api/health` | 健康检查 |
-| `GET /api/state` | 全量快照：`zones`（总量/空闲/每个资源 owner）、`orders`、`receipts`、`ledger`、`vf_ledger`、`config` |
-| `POST /api/reset` | 重置；body 为空用样例配置，或 `{"zones":[{"cores":2,"hugepages":2,"vf":1},{"cores":2,"hugepages":0,"vf":0}]}` |
+| `GET /api/state` | 全量快照：`round`（节点轮次=重置次数）、`zones`（总量/空闲/每个资源 owner）、`orders`、`receipts`、`ledger`、`vf_ledger`、`config` |
+| `POST /api/reset` | 重置并开启新一轮；body 为空用样例配置，或 `{"zones":[{"cores":2,"hugepages":2,"vf":1},{"cores":2,"hugepages":0,"vf":0}]}` |
 | `POST /api/orders` | 提交：`{cores, hugepages, vf:bool, policy:"reserve_first"|"after_receipt", hold_receipt:bool}` |
-| `POST /api/receipts/<Rid>/release` | 放行扣住的回执 |
-| `POST /api/receipts/<Rid>/reject` | 拒绝扣住的回执 |
+| `POST /api/receipts/<Rid>/release` | 放行扣住的回执；body 可带 `{"round": N}` 做轮次守卫 |
+| `POST /api/receipts/<Rid>/reject` | 拒绝扣住的回执；body 可带 `{"round": N}` 做轮次守卫 |
 
 业务性容量失败返回 HTTP 201/200 且订单 `status=failed`（方便演练脚本观察）；
-参数错误 400、回执不存在 404、回执已处理 409。
+参数错误 400（含非法 `round`，`error_code=bad_round`）、回执不存在 404
+（`error_code=not_found`，重置后旧回执即不存在）、回执已处理 409
+（`error_code=conflict`）、**跨轮操作 409（`error_code=round_mismatch`，
+回包另带 `current_round`，提示核对已中断、需要重跑）**。
+
+### 回执回包的同一时点语义与轮次（本次修复重点）
+
+- **问题背景**：旧实现里 Flask 先调引擎办结回执、释放锁，再单独调一次
+  `engine.snapshot()` 组装回包。两次加锁之间若另一窗口提交新申请或重置节点，
+  回包中的订单/回执是旧单办结的结果，余量与 VF 台账却可能取到新单领取后、
+  甚至重置后新一轮的数据——旧单归还的资源被算进新单领取，回包混用两轮数据。
+- **同一时点回包**：新增 `resolve_receipt_with_snapshot()`，在引擎**同一把
+  `RLock` 内**完成「轮次校验 → 回执办结（领/还/记账）→ 全量快照」，成功回包的
+  `order`、`receipt`、`state`（两区余量 + 资源 owner + 订单 + 回执 + VF 台账）、
+  `round` 严格对应本次办结的同一时点，任何并发申请/重置都无法插入。成功回包
+  字段保持兼容（`ok/order/receipt/state` 原样保留，仅新增 `round`）。
+- **节点轮次 `round`**：`round` 等于重置次数，每次重置 +1；订单、回执、每条
+  台账事件、每个快照都带 `round` 戳记。两轮里序号相同的 `O1`/`R1` 用
+  `(id, round)` 区分，自动演练与页面核对均按「单号 + 轮次」定位，绝不拿新轮
+  同号单补齐。
+- **办结后、回包取齐前遇到重置**：题面允许的两种行为中本实现选择「提示核对
+  已中断，需要重跑」。前端/演练脚本发起回执操作时带上所见轮次；节点已重置则
+  服务端返回 `409 round_mismatch`（请求进入前就已重置、旧回执不存在时为
+  `404`）。不带 `round` 的老客户端不拦截，仍享受同一时点回包保证。
+- **迟到结果只供原轮核对**：页面每秒轮询的是当前轮；若回执回包到达时画面已
+  切到新轮，前端只弹「该结果属于第 N 轮（旧轮），只供原轮核对」提示，不用旧轮回包
+  覆盖当前画面，顶栏轮次徽章置黄提醒。
+- **自动演练**：页面内演练与 `scripts/drill.py` 都只用回执成功回包**自带的
+  state** 核对资源领还（删除了旧的 `payload.state || GET /api/state` 回退），
+  并断言回包四处轮次戳记一致、VF 台账按轮次过滤。
 
 ## 4. 实测结果（本次交付前已执行）
 
-- `python3 -m unittest discover -s tests -v`：**15/15 通过**
-  （11 个引擎用例 + 4 个 HTTP 用例，含 40 线程并发抢占不变量）。
-- `python3 scripts/drill.py` 对 `python -m app.server`（Flask threaded）：
-  **核对项 49/49 通过，退出码 0**（报告：`scripts/drill-report.json`）。
-- 同一脚本对 Dockerfile 等价命令 `gunicorn -w 1 --threads 8 app.server:app`：
-  **49/49 通过**。
+- `python3 -m unittest discover -s tests -v`：**24/24 通过**
+  （原 15 个用例 + 新增 9 个：6 个引擎轮次/时点/并发用例，3 个 HTTP 轮次守卫与
+  回包一致性用例，含 20 线程回执办结与新申请并发不变量）。
+- `python3 scripts/drill.py` 分别对 `python -m app.server`（Flask threaded）与
+  Dockerfile 等价命令 `gunicorn -w 1 --threads 8 app.server:app`：
+  **核对项 79/79 通过，退出码 0**（报告：`scripts/drill-report.json`）。
+  原 49 项核对全部保留，新增 30 项覆盖两个交错回归场景：
+  - **E1 拒绝回执 × 新申请交错**：拒绝办结回包定格在办结时点——回包快照看不到
+    办结后才提交的新单、余量是旧单归还后的样例值、VF 台账只有旧单一领一还；
+    随后实时查询中新单独立入账，两套账互不串。
+  - **E2 回执办结 × 节点重置交错**：跨轮迟到操作返回 `409 round_mismatch`
+    （重置先于请求进入则 404）；新轮同号 `O1/R1` 可正常办结，回包只含新轮订单、
+    新轮 VF 台账无首轮 `return` 串入。
+- 另跑独立并发脚本（12 个回执线程 + 4 个申请线程 + 1 个重置线程，真实 HTTP 压
+  gunicorn，连续 3 轮）：每个成功回包轮次戳记一致、余量守恒、资源 owner 对得上、
+  VF 台账不串轮，跨轮请求全部 409/404，无失败项。
 - 静态资源 `/`、`/static/style.css`、`/static/app.js` 均 200；`node --check app.js`
-  语法通过；JS 中 21 个元素 id 与 `index.html` 全部交叉匹配；`docker-compose.yml`
+  语法通过；JS 中 22 个元素 id 与 `index.html` 全部交叉匹配；`docker-compose.yml`
   YAML 解析与关键字段校验通过。
 
 两个题面分支的关键终态（脚本实测摘录）：
@@ -201,8 +241,9 @@ O1 放行失败、VF 自动归还（NUMA0 终态 `{核0,页0,VF1}`，O2 持有�
 4. **单节点、固定两区**：配置接口支持改两区数量，但没有多节点、跨节点调度和
    Pod 启动失败重试/事件（K8s Events）等语义。
 5. **前端未做无头浏览器自动化点击**：沙箱无 Chromium；页面内自动演练的 JS 与
-   `scripts/drill.py` 共用同一套 API 与断言逻辑，后者已全量通过，JS 仅做了语法与
-   DOM id 交叉检查。
+   `scripts/drill.py` 共用同一套 API 与断言逻辑（含轮次一致性、按轮次过滤的 VF
+   台账核对），后者已全量通过，JS 仅做了语法与 DOM id 交叉检查。轮次徽章/迟到
+   回包提示的视觉效果需在浏览器中人工确认一次。
 6. **无鉴权/限流**：演练台默认监听 0.0.0.0:8000，仅适合本地/隔离网络演练，
    不要直接暴露到公网。
 7. 资源计数为整数容量模型，未模拟 CPU 拓扑（超线程、cache、NUMA 亲和掩码）、

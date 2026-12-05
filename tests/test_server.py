@@ -89,6 +89,73 @@ class ServerApiTests(unittest.TestCase):
         bad = self.client.post("/api/reset", json={"zones": [{"cores": 1}]})
         self.assertEqual(bad.status_code, 400)
 
+    def test_receipt_response_is_point_in_time_coherent(self):
+        """成功回包的 order/receipt/state/round 必须对应本次办结的同一时点。"""
+        r = self.post_json("/api/orders", {
+            "cores": 2, "hugepages": 2, "vf": True,
+            "policy": "reserve_first", "hold_receipt": True})
+        o1 = r.get_json()["order"]
+        rid = o1["receipt_id"]
+        rr = self.client.post(f"/api/receipts/{rid}/reject", json={"round": o1["round"]})
+        self.assertEqual(rr.status_code, 200, rr.data)
+        body = rr.get_json()
+        # 兼容字段保留。
+        self.assertTrue(body["ok"])
+        self.assertIn("order", body)
+        self.assertIn("receipt", body)
+        self.assertIn("state", body)
+        # 轮次戳记四处一致。
+        self.assertEqual(body["round"], o1["round"])
+        self.assertEqual(body["order"]["round"], o1["round"])
+        self.assertEqual(body["receipt"]["round"], o1["round"])
+        self.assertEqual(body["state"]["round"], o1["round"])
+        # 回包快照本身就是归还后的时点：余量恢复样例，无需再 GET 一次。
+        self.assertEqual(body["state"]["zones"][0]["free"],
+                         {"cores": 2, "hugepages": 2, "vf": 1})
+        vf = [(e["order_id"], e["action"], e["round"]) for e in body["state"]["vf_ledger"]]
+        self.assertIn((o1["id"], "claim", o1["round"]), vf)
+        self.assertIn((o1["id"], "return", o1["round"]), vf)
+
+    def test_cross_round_resolve_returns_409_round_mismatch(self):
+        r = self.post_json("/api/orders", {
+            "cores": 2, "hugepages": 2, "vf": True, "hold_receipt": True})
+        o1 = r.get_json()["order"]
+        rid = o1["receipt_id"]
+        old_round = o1["round"]
+        # 另一窗口重置 → 新轮。
+        self.client.post("/api/reset", json={})
+        # 迟到的旧轮操作被拒，且不会误伤新轮同号回执。
+        rr = self.client.post(f"/api/receipts/{rid}/reject", json={"round": old_round})
+        self.assertEqual(rr.status_code, 409)
+        body = rr.get_json()
+        self.assertEqual(body["error_code"], "round_mismatch")
+        self.assertEqual(body["current_round"], old_round + 1)
+        # 新轮同号单可正常提交并办结。
+        r2 = self.post_json("/api/orders", {
+            "cores": 1, "hugepages": 1, "vf": True, "hold_receipt": True})
+        o2 = r2.get_json()["order"]
+        self.assertEqual(o2["receipt_id"], rid)  # 同号 R1
+        self.assertEqual(o2["round"], old_round + 1)
+        rr2 = self.client.post(f"/api/receipts/{rid}/release", json={"round": o2["round"]})
+        self.assertEqual(rr2.status_code, 200, rr2.data)
+        self.assertEqual(rr2.get_json()["order"]["status"], "admitted")
+
+    def test_legacy_request_without_round_still_works(self):
+        r = self.post_json("/api/orders", {
+            "cores": 1, "hugepages": 1, "vf": True, "hold_receipt": True})
+        rid = r.get_json()["order"]["receipt_id"]
+        # 空 body / 不带 round 的老客户端请求仍被接受。
+        rr = self.client.post(f"/api/receipts/{rid}/release", json={})
+        self.assertEqual(rr.status_code, 200, rr.data)
+        self.assertEqual(rr.get_json()["order"]["status"], "admitted")
+        # 非法 round → 400。
+        r3 = self.post_json("/api/orders", {
+            "cores": 1, "hugepages": 1, "vf": True, "hold_receipt": True})
+        rid3 = r3.get_json()["order"]["receipt_id"]
+        bad = self.client.post(f"/api/receipts/{rid3}/release", json={"round": "x"})
+        self.assertEqual(bad.status_code, 400)
+        self.assertEqual(bad.get_json()["error_code"], "bad_round")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

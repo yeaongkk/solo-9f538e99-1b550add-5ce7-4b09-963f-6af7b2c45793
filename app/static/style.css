@@ -274,3 +274,16 @@ details.card[open] summary { margin-bottom: 12px; }
   .zones-grid, .config-grid, .preset-grid { grid-template-columns: 1fr; }
   .topbar h1 { font-size: 16px; }
 }
+
+/* ---------------- 节点轮次标识 ---------------- */
+.round-badge {
+  font-size: 12px; font-family: var(--mono); color: #1e3a8a;
+  background: #dbeafe; border: 1px solid #93c5fd; border-radius: 999px;
+  padding: 4px 10px; white-space: nowrap;
+}
+.round-badge.stale { color: #92400e; background: #fef3c7; border-color: #fcd34d; }
+.round-tag {
+  font-family: var(--mono); font-size: 10px; color: #475569;
+  background: #f1f5f9; border: 1px solid #e2e8f0; border-radius: 6px;
+  padding: 1px 5px; margin-left: 4px; white-space: nowrap;
+}
